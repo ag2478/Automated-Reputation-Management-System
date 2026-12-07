@@ -1,0 +1,20 @@
+# ARMS front end (frontend.py) as a service on each front-end node.
+# Install: sudo cp frontend/arms-frontend.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#          sudo systemctl enable --now arms-frontend
+# RabbitMQ login comes from the same env file as the back end, never from the repo.
+[Unit]
+Description=ARMS Front End (frontend.py on :8081, behind nginx :7812)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=dev
+WorkingDirectory=/home/dev/Automated-Reputation-Management-System/frontend
+Environment=FRONTEND_PORT=8081
+EnvironmentFile=-/etc/default/arms-frontend
+ExecStart=/usr/bin/python3 -u frontend.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

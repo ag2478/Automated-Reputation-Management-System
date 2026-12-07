@@ -128,6 +128,22 @@ def handle_portal_command(cmd: dict):
     return None
 
 
+# Only these ARMS services can be controlled by compose.py through the agent.
+ALLOWED_SERVICES = {"mariadb", "rabbitmq-server", "nginx", "arms-backend", "arms-review", "arms-frontend"}
+SERVICE_ACTIONS = {"start", "stop", "restart", "status"}
+
+
+def service_control(action: str, service: str) -> dict:
+    """start/stop/restart/status one allow-listed systemd service (used by compose.py)."""
+    if action == "status":
+        ok, out, err = run_cmd([SYSTEMCTL_BIN, "is-active", service], timeout=10)
+    else:
+        ok, out, err = run_cmd(["sudo", "-n", SYSTEMCTL_BIN, action, service], timeout=45)
+    print(f"[ARMS] compose {action}:{service} -> ok={ok}", flush=True)
+    return {"ok": ok, "host": LOCAL_HOST, "action": action, "service": service,
+            "detail": (out or err or ("active" if ok else "inactive"))[:200]}
+
+
 def handle_rpc_command(raw_text: str, parsed):
     """Fallback handler for legacy rmq_controller.py / trigger_git.py RPC calls."""
     cmd_name = ""
@@ -141,6 +157,13 @@ def handle_rpc_command(raw_text: str, parsed):
     if cmd_name in ("ping", "status", "health"):
         _, uptime, _ = run_cmd(["uptime", "-p"], timeout=5)
         return {"ok": True, "host": LOCAL_HOST, "status": "online", "uptime": uptime}
+
+    # compose.py service control: plain "action:service" text, e.g. "status:nginx"
+    if parsed is None and ":" in cmd_name:
+        svc_action, _, service = cmd_name.partition(":")
+        if svc_action in SERVICE_ACTIONS and service in ALLOWED_SERVICES:
+            return service_control(svc_action, service)
+        return {"ok": False, "host": LOCAL_HOST, "error": f"Service command not allowed: {cmd_name[:60]}"}
 
     # Add any additional custom RPC command branches here if needed
     return {"ok": False, "host": LOCAL_HOST, "error": f"Unrecognized command: {cmd_name or raw_text[:60]}"}

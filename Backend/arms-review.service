@@ -1,0 +1,20 @@
+# ARMS review worker (review_worker.py): sends the review emails + answers the dashboard.
+# Install on each back-end node (ojo-dev, ag2478-test):
+#   sudo cp Backend/arms-review.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now arms-review
+# Uses the same Backend/.env as auth_worker.py (DB_PASS etc).
+[Unit]
+Description=ARMS Review Worker (review emails + dashboard)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=dev
+WorkingDirectory=/home/dev/Automated-Reputation-Management-System/Backend
+EnvironmentFile=-/etc/default/arms-review
+ExecStart=/usr/bin/python3 -u review_worker.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
