@@ -209,15 +209,21 @@ def read_session(cookie_header):
 
 # ---------- RabbitMQ RPC ----------
 
+LAST_GOOD = []   # the broker that worked last time gets tried first (skips nodes that are down)
+
+
 def connect():
-    # try each RabbitMQ cluster node until one answers
-    for host in CLUSTER_HOSTS:
+    # try the last good broker, then each RabbitMQ cluster node until one answers
+    for host in LAST_GOOD + [h for h in CLUSTER_HOSTS if h not in LAST_GOOD]:
         try:
-            return pika.BlockingConnection(pika.ConnectionParameters(
+            conn = pika.BlockingConnection(pika.ConnectionParameters(
                 host=host, credentials=pika.PlainCredentials(RABBIT_USER, RABBIT_PASS),
                 socket_timeout=3, blocked_connection_timeout=5))
+            LAST_GOOD[:] = [host]
+            return conn
         except Exception:
             continue
+    LAST_GOOD.clear()
     raise ConnectionError("no RabbitMQ node reachable")
 
 
