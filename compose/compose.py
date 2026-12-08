@@ -26,7 +26,7 @@ VMS = {
     "jxo-dev":     ["mariadb"],                     # Galera DB node 1 (Josue)
     "ag2478-test": ["mariadb", "arms-backend", "arms-review"],   # Galera DB node 2 + back end node 2 (Andres)
     "ojo-dev":     ["arms-backend", "arms-review"],  # back end node 1 (Olu): login + review emails
-    "aks55-dev-1": ["arms-frontend", "nginx"],      # front end node 1 + load balancer :7812 (Alexander)
+    "aks55-dev-1": ["arms-frontend", "nginx", "arms-backend", "arms-review"],  # front end 1 + load balancer :7812 + back end node 3 (Alexander)
     "ag2478-prod": ["arms-frontend", "nginx"],      # front end node 2 + standby load balancer (Andres)
 }
 RABBIT_NODES = ["ag2478-dev", "ag2478-test", "ag2478-prod", "ojo-dev", "jxo-dev"]
@@ -37,6 +37,7 @@ ORDER = ["mariadb", "rabbitmq-server", "arms-backend", "arms-review", "arms-fron
 # Rolling deploy order: back end nodes first, then front end nodes, one VM at a time.
 DEPLOY = [("ojo-dev", "arms-backend"), ("ojo-dev", "arms-review"),
           ("ag2478-test", "arms-backend"), ("ag2478-test", "arms-review"),
+          ("aks55-dev-1", "arms-backend"), ("aks55-dev-1", "arms-review"),
           ("aks55-dev-1", "arms-frontend"), ("ag2478-prod", "arms-frontend")]
 FRONTEND_PORT = int(os.getenv("FRONTEND_PORT", "8081"))
 
@@ -85,6 +86,17 @@ def ask_agent(vm, body, wait=15):
         return {"ok": reply.startswith("SUCCESS"), "detail": reply.strip().splitlines()[0][:60]}
 
 
+def agent_online(vm):
+    # is the rmq-agent on that VM connected right now? (0 consumers = VM is off, don't wait on it)
+    try:
+        ch = connection.channel()
+        count = ch.queue_declare(queue=f"agent_{vm}", passive=True).method.consumer_count
+        ch.close()
+        return count > 0
+    except Exception:
+        return False
+
+
 def frontend_healthy(vm):
     # frontend.py answers /health with {"node": ..., "status": "up"}
     try:
@@ -105,6 +117,9 @@ if action == "deploy":
     print(f"{'STEP':<6}{'VM':<13}{'SERVICE':<15}RESULT")
     print("-" * 70)
     for step, (vm, service) in enumerate(DEPLOY, 1):
+        if not agent_online(vm):
+            print(f"{step:<6}{vm:<13}{service:<15}SKIPPED (VM offline)")
+            continue
         pull = ask_agent(vm, json.dumps({"action": "git_pull", "restart_services": False}), wait=40)
         if not (pull and pull.get("ok")):
             sys.exit(f"{step:<6}{vm:<13}{service:<15}git pull FAILED: {pull} -- stopping so the other nodes keep serving")
@@ -132,7 +147,11 @@ jobs.sort(key=lambda j: ORDER.index(j[1]) if j[1] in ORDER else len(ORDER))
 if action == "stop":
     jobs.reverse()
 
+online = {vm: agent_online(vm) for vm in set(vm for vm, _ in jobs)}
 for vm, service in jobs:
+    if not online[vm]:
+        print(f"{vm:<13}{service:<17}OFFLINE (VM / agent not connected)")
+        continue
     reply = ask_agent(vm, f"{action}:{service}")
     if reply is None:
         result = "NO ANSWER (is rmq-agent running on that VM?)"
