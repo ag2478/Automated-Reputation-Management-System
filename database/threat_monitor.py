@@ -13,6 +13,7 @@ import pymysql
 THRESHOLD = int(os.environ.get("THRESHOLD", "5"))
 WINDOW_MIN = int(os.environ.get("WINDOW_MIN", "5"))
 INTERVAL = int(os.environ.get("INTERVAL", "5"))
+BLOCK_MIN = int(os.environ.get("BLOCK_MIN", "10"))
 
 DETECT = """
 SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(message, '''', 2), '''', -1) AS username,
@@ -64,6 +65,14 @@ def main():
                           f"across {nodes} back end node(s) between {first} "
                           f"and {last}. Recorded in security_alerts.",
                           flush=True)
+                    cur.execute(
+                        "INSERT INTO blocked_users (username, reason, "
+                        "blocked_until) VALUES (%s,%s,NOW() + INTERVAL %s MINUTE) "
+                        "ON DUPLICATE KEY UPDATE reason=VALUES(reason), "
+                        "blocked_until=VALUES(blocked_until)",
+                        (username, f"{failures} failed logins", BLOCK_MIN))
+                    print(f"[RESPONSE] {username} blocked for {BLOCK_MIN} min "
+                          f"(blocked_users).", flush=True)
         except pymysql.MySQLError as exc:
             print(f"[warn] database error: {exc}", flush=True)
             conn = None
