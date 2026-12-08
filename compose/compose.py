@@ -25,9 +25,9 @@ CLUSTER_HOSTS = ["ag2478-dev", "ag2478-test", "ag2478-prod", "aks55-dev-1", "ojo
 VMS = {
     "jxo-dev":     ["mariadb"],                     # Galera DB node 1 (Josue)
     "ag2478-test": ["mariadb", "arms-backend", "arms-review"],   # Galera DB node 2 + back end node 2 (Andres)
-    "ojo-dev":     ["arms-backend", "arms-review"],  # back end node 1 (Olu): login + review emails
+    "ojo-dev":     ["arms-backend", "arms-review", "arms-frontend"],  # back end node 1 + front end node 2 (Olu)
     "aks55-dev-1": ["arms-frontend", "nginx", "arms-backend", "arms-review"],  # front end 1 + load balancer :7812 + back end node 3 (Alexander)
-    "ag2478-prod": ["arms-frontend", "nginx"],      # front end node 2 + standby load balancer (Andres)
+    "ag2478-prod": ["arms-frontend", "nginx"],      # front end node 3 (backup) + standby load balancer (Andres)
 }
 RABBIT_NODES = ["ag2478-dev", "ag2478-test", "ag2478-prod", "ojo-dev", "jxo-dev"]
 
@@ -38,7 +38,7 @@ ORDER = ["mariadb", "rabbitmq-server", "arms-backend", "arms-review", "arms-fron
 DEPLOY = [("ojo-dev", "arms-backend"), ("ojo-dev", "arms-review"),
           ("ag2478-test", "arms-backend"), ("ag2478-test", "arms-review"),
           ("aks55-dev-1", "arms-backend"), ("aks55-dev-1", "arms-review"),
-          ("aks55-dev-1", "arms-frontend"), ("ag2478-prod", "arms-frontend")]
+          ("aks55-dev-1", "arms-frontend"), ("ojo-dev", "arms-frontend"), ("ag2478-prod", "arms-frontend")]
 FRONTEND_PORT = int(os.getenv("FRONTEND_PORT", "8081"))
 
 action = sys.argv[1] if len(sys.argv) > 1 else "status"
