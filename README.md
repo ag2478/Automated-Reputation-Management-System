@@ -1,5 +1,16 @@
 # Automated-Reputation-Management-System
 
+Apply latest build by pulling current repo.
+
+all codes pushes should be complete by 12/8/26
+
+RMQ Complete, Diagnostic view enabled and tested.
+
+
+
+
+
+
 # 9/21 - ag2478
 # dev, test, and prod environements (lubuntu) created
 # RabbitMQ running on ag2478 laptop and connection to three environments tested
