@@ -89,7 +89,7 @@ class H(BaseHTTPRequestHandler):
             return
         page = ("<!doctype html><html><head><meta charset='utf-8'>"
                 "<meta http-equiv='refresh' content='3'><title>ARMS database live view</title>"
-                f"<style>{CSS}</style></head><body><h1>ARMS database live view</h1>"
+                f"<style>{CSS}</style></head><body><h1>ARMS database live view &ndash; {html.escape(os.uname().nodename)}</h1>"
                 f"<p class='small'>Read-only. Refreshes every 3 seconds. {time.strftime('%Y-%m-%d %H:%M:%S')} (server time)</p>"
                 f"{build()}</body></html>").encode()
         self.send_response(200)
