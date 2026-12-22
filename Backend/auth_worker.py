@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ARMS Backend Auth Worker — HA RabbitMQ + Galera Failover, Rate Limiting & Triple Logging."""
+"""ARMS Backend Auth Worker — HAProxy + Galera Failover, Cluster-Wide Blocking (#68) & Triple Logging."""
 
 import hashlib
 import hmac
@@ -20,7 +20,8 @@ import pika
 import pymysql
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 LOCAL_HOST = socket.gethostname()
 QUEUE_NAME = "fe_to_be_queue"
@@ -43,11 +44,25 @@ DB_PORT = int(os.getenv("DB_PORT", "3306"))
 RMQ_USER = os.getenv("RMQ_USER", "repo_user")
 RMQ_PASS = os.getenv("RMQ_PASS", "repo_pass")
 
-# Galera DB cluster nodes (tries .env DB_HOST first, then fails over)
-GALERA_NODES = ["jxo-dev", "aks55-dev", "ag2478-test"]
+# Ordered DB endpoints: HAProxy (:3307) first, then direct Galera failover (:3306)
+_RAW_DB_ENDPOINTS = [
+    ("127.0.0.1", 3307),     # Local HAProxy (ojo-dev / jxo-dev)
+    ("ojo-dev", 3307),       # Peer workers routing via ojo-dev HAProxy
+    ("jxo-dev", 3307),       # Peer HAProxy on jxo-dev (if running)
+]
 ENV_DB_HOST = os.getenv("DB_HOST")
-if ENV_DB_HOST and ENV_DB_HOST not in GALERA_NODES:
-    GALERA_NODES.insert(0, ENV_DB_HOST)
+if ENV_DB_HOST:
+    _RAW_DB_ENDPOINTS.append((ENV_DB_HOST, DB_PORT))
+_RAW_DB_ENDPOINTS.extend([
+    ("jxo-dev", 3306),
+    ("ag2478-test", 3306),
+    ("aks55-dev", 3306),
+])
+
+DB_ENDPOINTS = []
+for _ep in _RAW_DB_ENDPOINTS:
+    if _ep not in DB_ENDPOINTS:
+        DB_ENDPOINTS.append(_ep)
 
 # RabbitMQ cluster nodes (Tailscale IPs from rmq_agent.py)
 RMQ_CLUSTER_HOSTS = [
@@ -60,11 +75,15 @@ RMQ_CLUSTER_HOSTS = [
 ]
 ENV_RMQ_HOST = os.getenv("RMQ_HOST")
 
-# Security: PBKDF2 iterations (matches arms_db.py) & Brute-Force Rate Limiter
+# Security: PBKDF2 iterations, per-node limiter & cluster-wide auto-blocker (Issue #68)
 ITERATIONS = 200_000
 FAILED_LOGINS = defaultdict(list)
 MAX_ATTEMPTS = 5
 WINDOW_SECONDS = 60
+
+CLUSTER_MAX_ATTEMPTS = 5
+CLUSTER_WINDOW_MIN = 5
+CLUSTER_BLOCK_MIN = 10
 
 SHUTTING_DOWN = False
 ACTIVE_CHANNEL = None
@@ -107,7 +126,7 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-# ---------- Brute-Force Rate Limiter ----------
+# ---------- Brute-Force Rate Limiters (Per-Node + Cluster-Wide #68) ----------
 
 def is_rate_limited(key: str) -> bool:
     now = time.time()
@@ -115,31 +134,86 @@ def is_rate_limited(key: str) -> bool:
     return len(FAILED_LOGINS[key]) >= MAX_ATTEMPTS
 
 
-# ---------- MariaDB Galera Failover Connection ----------
+def is_cluster_blocked(conn, usernames: list):
+    """Issue #68: Check reputation_app.blocked_users for an active lockout."""
+    names = [u for u in dict.fromkeys(usernames) if u]
+    if not names:
+        return None
+    try:
+        placeholders = ", ".join(["%s"] * len(names))
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT username, reason, blocked_until FROM blocked_users "
+                f"WHERE username IN ({placeholders}) AND blocked_until > NOW() LIMIT 1",
+                tuple(names),
+            )
+            return cur.fetchone()
+    except Exception as exc:
+        logger.warning("blocked_users check skipped: %s", exc)
+        return None
+
+
+def check_and_auto_block(conn, ch, identifier: str):
+    """Auto-escalate distributed brute-force attempts across all backend workers."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS fails, COUNT(DISTINCT source) AS nodes_hit "
+                "FROM logs "
+                "WHERE message = %s AND created_at > NOW() - INTERVAL %s MINUTE",
+                (f"LOGIN_FAILED for '{identifier}'", CLUSTER_WINDOW_MIN),
+            )
+            row = cur.fetchone() or {}
+            fails = row.get("fails", 0)
+            nodes_hit = row.get("nodes_hit", 1)
+
+            if fails >= CLUSTER_MAX_ATTEMPTS:
+                reason = f"Auto-blocked: {fails} failed logins across {nodes_hit} node(s) in {CLUSTER_WINDOW_MIN}m"
+                cur.execute(
+                    "INSERT INTO blocked_users (username, reason, blocked_at, blocked_until) "
+                    "VALUES (%s, %s, NOW(), NOW() + INTERVAL %s MINUTE) "
+                    "ON DUPLICATE KEY UPDATE "
+                    "reason = VALUES(reason), blocked_at = NOW(), blocked_until = VALUES(blocked_until)",
+                    (identifier, reason, CLUSTER_BLOCK_MIN),
+                )
+                emit_log(
+                    ch,
+                    "WARN",
+                    f"AUTO_BLOCKED '{identifier}' cluster-wide for {CLUSTER_BLOCK_MIN}m ({fails} fails, {nodes_hit} node(s))",
+                    conn=conn,
+                )
+    except Exception as exc:
+        logger.warning("Auto-block escalation skipped: %s", exc)
+
+
+# ---------- HAProxy-First + Galera Direct Failover Connection ----------
 
 def connect_db():
     last_err = None
-    for host in GALERA_NODES:
+    for host, port in DB_ENDPOINTS:
         try:
             return pymysql.connect(
                 host=host,
-                port=DB_PORT,
+                port=port,
                 user=DB_USER,
                 password=DB_PASS,
                 database=DB_NAME,
-                connect_timeout=3,
+                connect_timeout=2,
                 autocommit=True,
                 cursorclass=pymysql.cursors.DictCursor,
             )
         except Exception as exc:
             last_err = exc
-            logger.warning("DB node %s unreachable: %s", host, exc)
+            if port == 3307:
+                logger.debug("HAProxy endpoint %s:%s unavailable: %s", host, port, exc)
+            else:
+                logger.warning("DB endpoint %s:%s unreachable: %s", host, port, exc)
     raise ConnectionError(f"All Galera DB nodes unreachable. Last error: {last_err}")
 
 
 # ---------- Triple-Layer Audit Logging ----------
 
-def emit_log(ch, level: str, message: str):
+def emit_log(ch, level: str, message: str, conn=None):
     """Logs to stdout/rsyslog, MariaDB logs table, and RabbitMQ logs queue."""
     if level == "ERROR":
         logger.error(message)
@@ -148,17 +222,19 @@ def emit_log(ch, level: str, message: str):
     else:
         logger.info(message)
 
-    # 1. MariaDB logs table
+    # 1. MariaDB logs table (reuses caller connection if provided)
+    owns_conn = conn is None
     try:
-        conn = connect_db()
+        db_conn = conn if conn is not None else connect_db()
         try:
-            with conn.cursor() as cur:
+            with db_conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO logs (source, level, message) VALUES (%s, %s, %s)",
                     (f"be:{LOCAL_HOST}"[:30], level, message),
                 )
         finally:
-            conn.close()
+            if owns_conn:
+                db_conn.close()
     except Exception:
         pass
 
@@ -201,7 +277,7 @@ def handle_register(ch, data: dict) -> dict:
                 (username, email, hash_password(password), business_name),
             )
             user_id = cur.lastrowid
-        emit_log(ch, "INFO", f"Registered user '{username}' (id={user_id})")
+        emit_log(ch, "INFO", f"Registered user '{username}' (id={user_id})", conn=conn)
         return {
             "status": "success",
             "message": "Account created! You can now log in.",
@@ -210,10 +286,10 @@ def handle_register(ch, data: dict) -> dict:
         }
     except pymysql.err.IntegrityError as exc:
         field = "email" if "email" in str(exc).lower() else "username"
-        emit_log(ch, "WARN", f"Registration rejected: duplicate {field} ('{username}')")
+        emit_log(ch, "WARN", f"Registration rejected: duplicate {field} ('{username}')", conn=conn)
         return {"status": "error", "message": f"That {field} is already registered."}
     except Exception as exc:
-        emit_log(ch, "ERROR", f"Registration error: {exc}")
+        emit_log(ch, "ERROR", f"Registration error: {exc}", conn=conn)
         return {"status": "error", "message": "Registration failed."}
     finally:
         conn.close()
@@ -249,9 +325,26 @@ def handle_login(ch, data: dict) -> dict:
             )
             user = cur.fetchone()
 
+        # Issue #68: Enforce cluster-wide blocklist before checking password
+        check_names = [identifier]
+        if user and user.get("username"):
+            check_names.append(user["username"])
+        blocked = is_cluster_blocked(conn, check_names)
+        if blocked:
+            emit_log(
+                ch,
+                "WARN",
+                f"LOGIN_BLOCKED (cluster blocklist) for '{blocked['username']}' until {blocked['blocked_until']}",
+                conn=conn,
+            )
+            return {
+                "status": "error",
+                "message": "Account temporarily blocked due to repeated failed logins. Try again later.",
+            }
+
         if user and verify_password(password, user["password_hash"]):
             FAILED_LOGINS.pop(rate_key, None)
-            emit_log(ch, "INFO", f"LOGIN_SUCCESS for '{user['username']}'")
+            emit_log(ch, "INFO", f"LOGIN_SUCCESS for '{user['username']}'", conn=conn)
             return {
                 "status": "success",
                 "message": "Login successful!",
@@ -265,10 +358,11 @@ def handle_login(ch, data: dict) -> dict:
             }
 
         FAILED_LOGINS[rate_key].append(time.time())
-        emit_log(ch, "WARN", f"LOGIN_FAILED for '{identifier}'")
+        emit_log(ch, "WARN", f"LOGIN_FAILED for '{identifier}'", conn=conn)
+        check_and_auto_block(conn, ch, identifier)
         return {"status": "error", "message": "Invalid username or password."}
     except Exception as exc:
-        emit_log(ch, "ERROR", f"Login error: {exc}")
+        emit_log(ch, "ERROR", f"Login error: {exc}", conn=conn)
         return {"status": "error", "message": "Login failed."}
     finally:
         conn.close()
